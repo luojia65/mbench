@@ -121,7 +121,8 @@ impl HsmHartPool {
         READY_BARRIER.store(0, Ordering::Release);
         START_BARRIER.store(barrier_epoch(self.next_epoch), Ordering::Release);
 
-        let mut online = 1usize;
+        // Try every selected DT hart before waiting for any one worker to park.
+        let mut start_error = None;
         for slot_idx in 1..target_total {
             let slot = slot_ref(slot_idx);
             let hid = self.hart_ids[slot_idx];
@@ -143,20 +144,31 @@ impl HsmHartPool {
                 )
             };
             if ret.error != 0 {
-                let _ = self.stop_all();
-                return Err(FailReason::SecondaryHartError(sbi::error_code(ret)));
+                start_error.get_or_insert(FailReason::SecondaryHartError(sbi::error_code(ret)));
+                continue;
             }
             self.slot_started[slot_idx] = true;
+        }
+
+        // Workers sample the initial epoch before parking. Wait before sending STOP.
+        for slot_idx in 1..target_total {
+            if !self.slot_started[slot_idx] {
+                continue;
+            }
+            let slot = slot_ref(slot_idx);
             if let Err(err) =
                 self.wait_until(|| slot.state.load(Ordering::Acquire) == WORKER_PARKED)
             {
                 self.poisoned = true;
                 return Err(err);
             }
-            online += 1;
-            self.active_workers = online - 1;
         }
-        Ok(online)
+        if let Some(err) = start_error {
+            let _ = self.stop_all();
+            return Err(err);
+        }
+        self.active_workers = target_total - 1;
+        Ok(target_total)
     }
 
     /// Broadcasts `SatpTarget` (`Bare` or static identity `Sv39`) to all active secondary workers.
@@ -243,22 +255,19 @@ impl HsmHartPool {
 
     /// Stops all started secondary workers via `sbi::hsm::hart_stop` and verifies `STOPPED` per hart.
     pub(crate) fn stop_all(&mut self) -> Result<(), FailReason> {
-        let mut any_started = false;
-        for idx in 1..self.total_harts {
-            if self.slot_started[idx] {
-                any_started = true;
-                break;
-            }
-        }
-        if !any_started {
+        if !self.slot_started[1..self.total_harts].contains(&true) {
             self.active_workers = 0;
             return Ok(());
         }
 
         self.next_epoch = self.next_epoch.wrapping_add(1);
         let ep = self.next_epoch;
-        for idx in 1..self.total_harts {
-            if self.slot_started[idx] {
+        for (idx, &started) in self.slot_started[..self.total_harts]
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            if started {
                 let slot = slot_ref(idx);
                 slot.cmd.store(CMD_STOP, Ordering::Relaxed);
                 slot.epoch.store(ep, Ordering::Release);

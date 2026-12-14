@@ -193,7 +193,7 @@ fn parse_harts(fdt: &Fdt<'_>, boot_hart_id: usize, info: &mut HardwareInfo) {
         saw_cpu = true;
         common_isa &= detect_cpu_isa(cpu);
 
-        if hart_id != boot_hart_id && count < MAX_HARTS {
+        if count < MAX_HARTS && !info.hart_ids[..count].contains(&hart_id) {
             info.hart_ids[count] = hart_id;
             count += 1;
         }
